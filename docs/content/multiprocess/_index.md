@@ -108,6 +108,8 @@ IN_PROGRESS = Gauge("inprogress_requests", "help", multiprocess_mode='livesum')
 ### `MultiProcessCollector(registry, path=None)`
 
 Collector that aggregates metrics written by all processes in the multiprocess directory.
+On POSIX systems it also retires files from dead writers during collection, so stale files
+do not keep contributing after a worker is killed without a cleanup callback.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -141,9 +143,10 @@ when a worker exits to prevent stale `live*` gauge values from accumulating.
 | `pid` | `int` | required | PID of the process that has exited. |
 | `path` | `Optional[str]` | `None` | Path to the multiprocess directory. Defaults to the `PROMETHEUS_MULTIPROC_DIR` environment variable. |
 
-Returns `None`. Only removes files for `live*` gauge modes (e.g. `livesum`, `liveall`); files
-for non-live modes are left in place so their last values remain visible until the directory is
-wiped on restart.
+Returns `None`. Files for `live*` gauge modes (e.g. `livesum`, `liveall`) are removed. Values
+from files for non-live modes are merged into one fixed archive file per metric type (for
+example `counter_archive.db`) and the per-process file is removed. The archive is safe to
+collect repeatedly, and its size is driven by metric series rather than by scrape count.
 
 ```python
 # Gunicorn config

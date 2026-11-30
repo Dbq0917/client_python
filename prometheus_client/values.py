@@ -1,6 +1,7 @@
 import os
 from threading import Lock
 from typing import Callable, List
+import uuid
 import warnings
 
 from .mmap_dict import mmap_key, MmapedDict
@@ -55,7 +56,11 @@ def MultiProcessValue(process_identifier=os.getpid):
     """
     files = {}
     values = []
-    pid = {'value': process_identifier()}
+    initial_pid = process_identifier()
+    process = {
+        'pid': initial_pid,
+        'identity': _new_process_identity(initial_pid),
+    }
     # Use a single global lock when in multi-processing mode
     # as we presume this means there is no threading going on.
     # This avoids the need to also have mutexes in __MmapDict.
@@ -93,17 +98,19 @@ def MultiProcessValue(process_identifier=os.getpid):
             if file_prefix not in files:
                 filename = os.path.join(
                     os.environ.get('PROMETHEUS_MULTIPROC_DIR'),
-                    '{}_{}.db'.format(file_prefix, pid['value']))
+                    '{}_{}_{}.db'.format(
+                        file_prefix, process['pid'], process['identity']))
 
-                files[file_prefix] = MmapedDict(filename)
+                files[file_prefix] = MmapedDict(filename, lock=True)
             self._file = files[file_prefix]
             self._key = mmap_key(metric_name, name, labelnames, labelvalues, help_text)
             self._value, self._timestamp = self._file.read_value(self._key)
 
         def __check_for_pid_change(self):
             actual_pid = process_identifier()
-            if pid['value'] != actual_pid:
-                pid['value'] = actual_pid
+            if process['pid'] != actual_pid:
+                process['pid'] = actual_pid
+                process['identity'] = _new_process_identity(actual_pid)
                 # There has been a fork(), reset all the values.
                 for f in files.values():
                     f.close()
@@ -147,6 +154,26 @@ def MultiProcessValue(process_identifier=os.getpid):
                 values.clear()
 
     return MmapedValue
+
+
+def _new_process_identity(pid):
+    """Return an identity which is unique to this writer generation.
+
+    The PID alone can be reused by the kernel.  Combining it with the process
+    start time makes it possible to distinguish a restarted process from the
+    previous owner of the same PID, while the UUID also handles identifiers
+    that are not real PIDs (and PID reuse within a process start time in tests).
+    """
+    try:
+        with open('/proc/{}/stat'.format(pid), 'rb') as stat:
+            # The second field (comm) may contain spaces and parentheses, so
+            # split after its closing parenthesis.  starttime is field 22,
+            # which is index 19 after the comm field.
+            fields = stat.read().rsplit(b')', 1)[1].split()
+            start_time = fields[19].decode()
+    except (OSError, IndexError):
+        start_time = 'unknown'
+    return '{}-{}'.format(start_time, uuid.uuid4().hex)
 
 
 def get_value_class():

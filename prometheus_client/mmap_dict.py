@@ -2,7 +2,13 @@ import json
 import mmap
 import os
 import struct
-from typing import List
+from typing import Any, List
+
+_fcntl: Any
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
 
 _INITIAL_MMAP_SIZE = 1 << 16
 _pack_integer_func = struct.Struct(b'i').pack
@@ -60,9 +66,11 @@ class MmapedDict:
     Not thread safe.
     """
 
-    def __init__(self, filename, read_mode=False):
+    def __init__(self, filename, read_mode=False, lock=False):
         self._f = open(filename, 'rb' if read_mode else 'a+b')
         self._fname = filename
+        if lock and not read_mode and _fcntl is not None:
+            _fcntl.flock(self._f.fileno(), _fcntl.LOCK_EX)
         capacity = os.fstat(self._f.fileno()).st_size
         if capacity == 0:
             self._f.truncate(_INITIAL_MMAP_SIZE)
@@ -132,6 +140,9 @@ class MmapedDict:
             self._init_value(key)
         pos = self._positions[key]
         return _unpack_two_doubles(self._m, pos)
+
+    def has_key(self, key):
+        return key in self._positions
 
     def write_value(self, key, value, timestamp):
         if key not in self._positions:

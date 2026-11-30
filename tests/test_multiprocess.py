@@ -282,6 +282,88 @@ class TestMultiProcess(unittest.TestCase):
         self.assertEqual(3, self.registry.get_sample_value('c_total'))
         self.assertEqual(1, c1._value.get())
 
+    def test_counter_does_not_inherit_after_pid_reuse(self):
+        pid = 0
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        c1 = Counter('c', 'help', registry=None)
+        c1.inc(5)
+        self.assertEqual(5, c1._value.get())
+
+        # A new process reusing the same pid must not open the previous
+        # generation's mmap file.
+        values.close_all_multiprocess_files()
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        c2 = Counter('c', 'help', registry=None)
+        self.assertEqual(0, c2._value.get())
+        c2.inc(1)
+        self.assertEqual(1, c2._value.get())
+        self.assertEqual(6, self.registry.get_sample_value('c_total'))
+
+        # The old generation was retired into the archive during collection;
+        # only the replacement writer's file is still a live counter file.
+        counter_files = glob.glob(os.path.join(self.tempdir, 'counter_0_*.db'))
+        self.assertEqual(1, len(counter_files))
+        self.assertEqual(
+            1, len(glob.glob(os.path.join(self.tempdir, 'counter_archive*.db')))
+        )
+
+    def test_dead_counter_is_archived_and_merge_is_idempotent(self):
+        pid = 0
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        c1 = Counter('c', 'help', registry=None)
+        c1.inc(5)
+        values.close_all_multiprocess_files()
+
+        source_files = glob.glob(os.path.join(self.tempdir, 'counter_0_*.db'))
+        self.assertEqual(1, len(source_files))
+        mark_process_dead(pid, self.tempdir)
+        self.assertFalse(os.path.exists(source_files[0]))
+        self.assertEqual(
+            [os.path.join(self.tempdir, 'counter_archive.db')],
+            glob.glob(os.path.join(self.tempdir, 'counter_archive.db')),
+        )
+        self.assertEqual(5, self.registry.get_sample_value('c_total'))
+
+        # A repeated mark must not add the dead writer's values again.
+        mark_process_dead(pid, self.tempdir)
+        self.assertEqual(5, self.registry.get_sample_value('c_total'))
+
+        # A replacement writer with the same pid starts from zero, while the
+        # dead writer's contribution remains in the archive.
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        c2 = Counter('c', 'help', registry=None)
+        self.assertEqual(0, c2._value.get())
+        c2.inc(2)
+        self.assertEqual(
+            1, len(glob.glob(os.path.join(self.tempdir, 'counter_archive*.db')))
+        )
+        self.assertEqual(7, self.registry.get_sample_value('c_total'))
+
+    def test_mark_dead_does_not_retire_reused_pid_writer(self):
+        pid = 0
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        old = Counter('c', 'help', registry=None)
+        old.inc(5)
+        old_source = glob.glob(os.path.join(self.tempdir, 'counter_0_*.db'))[0]
+        values.close_all_multiprocess_files()
+
+        # The old writer's pid can be reused before the process manager gets a
+        # chance to call mark_process_dead.  The replacement is still writing,
+        # so its file must not be archived or removed.
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        new = Counter('c', 'help', registry=None)
+        new.inc(2)
+        new_source = [
+            f for f in glob.glob(os.path.join(self.tempdir, 'counter_0_*.db'))
+            if f != old_source
+        ][0]
+        mark_process_dead(pid, self.tempdir)
+
+        self.assertFalse(os.path.exists(old_source))
+        self.assertTrue(os.path.exists(new_source))
+        self.assertEqual(2, new._value.get())
+        self.assertEqual(7, self.registry.get_sample_value('c_total'))
+
     def test_initialization_detects_pid_change(self):
         pid = 0
         values.ValueClass = MultiProcessValue(lambda: pid)
@@ -294,12 +376,18 @@ class TestMultiProcess(unittest.TestCase):
             return fs
 
         c1 = Counter('c1', 'c1', registry=None)
-        self.assertEqual(files(), ['counter_0.db'])
+        self.assertEqual(len(files()), 1)
+        self.assertTrue(files()[0].startswith('counter_0_'))
         c2 = Counter('c2', 'c2', registry=None)
-        self.assertEqual(files(), ['counter_0.db'])
+        self.assertEqual(len(files()), 1)
+        self.assertTrue(files()[0].startswith('counter_0_'))
         pid = 1
         c3 = Counter('c3', 'c3', registry=None)
-        self.assertEqual(files(), ['counter_0.db', 'counter_1.db'])
+        self.assertEqual(len(files()), 2)
+        self.assertEqual(
+            sorted(f.split('_')[1] for f in files()),
+            ['0', '1'],
+        )
 
     def test_collect(self):
         pid = 0
@@ -513,6 +601,18 @@ class TestMultiProcess(unittest.TestCase):
         ]
 
         self.assertEqual(metrics['h'].samples, expected_histogram)
+
+    def test_merge_does_not_count_the_same_writer_twice(self):
+        pid = 0
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        c = Counter('c', 'help', registry=None)
+        c.inc(4)
+
+        files = glob.glob(os.path.join(self.tempdir, 'counter_*.db'))
+        metrics = {
+            m.name: m for m in self.collector.merge(files + files)
+        }
+        self.assertEqual([Sample('c_total', {}, 4.0)], metrics['c'].samples)
 
     def test_missing_gauge_file_during_merge(self):
         # These files don't exist, just like if mark_process_dead(9999999) had been
